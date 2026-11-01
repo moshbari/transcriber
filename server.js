@@ -141,6 +141,67 @@ async function fetchYouTubeCaptions(url, jobId, useProxy) {
   return { text, segments, language: lang };
 }
 
+// --- 🏠 Home downloader (YouTube from a home internet line, no paid proxy) ---
+// See homeWorker.js. The helper on Mosh's Mac fetches captions (json3) or, for a
+// video with none, the audio; this server does the rest as before.
+const home = require('./homeWorker');
+const homeUpload = require('multer')({ dest: '/tmp/home-worker', limits: { fileSize: 2 * 1024 * 1024 * 1024 } });
+app.use('/api/home-worker', (req, res, next) => {
+  if (req.path === '/status' || home.authed(req)) return next();
+  res.status(401).json({ error: 'not allowed' });
+});
+app.get('/api/home-worker/status', (_req, res) => res.json(home.status()));
+app.get('/api/home-worker/next', async (_req, res) => { const j = await home.next(); if (!j) return res.status(204).end(); res.json(j); });
+app.post('/api/home-worker/:id/progress', (req, res) => res.json({ ok: home.progress(req.params.id, req.body && req.body.progress) }));
+app.post('/api/home-worker/:id/fail', (req, res) => res.json({ ok: home.fail(req.params.id, req.body && req.body.error) }));
+app.post('/api/home-worker/:id/file', homeUpload.fields([{ name: 'video', maxCount: 1 }, { name: 'audio', maxCount: 1 }, { name: 'subs', maxCount: 12 }]), (req, res) => {
+  const f = req.files || {};
+  let info = {};
+  try { info = JSON.parse((req.body && req.body.info) || '{}'); } catch {}
+  const subs = (f.subs || []).map((x) => ({ name: x.originalname, path: x.path }));
+  const ok = home.complete(req.params.id, { video: f.video?.[0]?.path || null, audio: f.audio?.[0]?.path || null }, info, { subs });
+  if (!ok) [...(f.video || []), ...(f.audio || []), ...(f.subs || [])].forEach((x) => fs.rm(x.path, () => {}));
+  res.json({ ok });
+});
+
+/** json3 caption files ({name, path}) → { text, segments, language } (en, then bn, then hi). */
+function captionsFromFiles(list) {
+  if (!list.length) return null;
+  const code = (n) => (n.match(/\.([A-Za-z-]+)\.json3$/) || [])[1] || '';
+  const pick = (re) => list.find((f) => re.test(code(f.name)));
+  const first = pick(/^en/i) || pick(/^bn/i) || pick(/^hi/i) || list[0];
+  let data;
+  try { data = JSON.parse(fs.readFileSync(first.path, 'utf8')); } finally { list.forEach((f) => fs.rm(f.path, () => {})); }
+  const segments = (data.events || []).filter((e) => e.segs).map((e) => ({
+    start: (e.tStartMs || 0) / 1000,
+    end: ((e.tStartMs || 0) + (e.dDurationMs || 0)) / 1000,
+    text: (e.segs || []).map((x) => x.utf8 || '').join('').replace(/\s+/g, ' ').trim(),
+  })).filter((x) => x.text);
+  if (!segments.length) return null;
+  return { text: segments.map((x) => x.text).join(' ').replace(/\s+/g, ' ').trim(), segments, language: code(first.name) || 'unknown' };
+}
+
+/** Captions via the home helper, or null (none / helper offline). */
+async function homeCaptions(url) {
+  if (!home.online()) return null;
+  try {
+    const r = await home.download(url, null, { kind: 'captions', langs: SUB_LANGS });
+    return captionsFromFiles(r.subs || []);
+  } catch (e) { console.error('[home] captions:', e.message); return null; }
+}
+
+/** Audio via the home helper into audioPath (mp3). True if it worked. */
+async function homeAudio(url, audioPath) {
+  if (!home.online()) return false;
+  try {
+    const r = await home.download(url, null, { kind: 'audio' });
+    const src = r.files.audio || r.files.video;
+    await run(`ffmpeg -y -v error -i "${src}" -vn -ac 1 -ar 16000 -b:a 64k "${audioPath}"`);
+    fs.rm(src, () => {});
+    return true;
+  } catch (e) { console.error('[home] audio:', e.message); return false; }
+}
+
 // Build a Cookie header for youtube.com from the Netscape cookie jar so we can
 // fetch the watch page as a logged-in user (bypasses the consent/bot gate).
 function youtubeCookieHeader() {
@@ -388,7 +449,7 @@ app.post('/transcribe', async (req, res) => {
     // through to the audio path only if the video has no captions.
     if (isYouTube(url)) {
       try {
-        const cap = (useProxy && await fetchYouTubeCaptionsProxy(url)) || (await fetchYouTubeCaptionsWeb(url)) || (await fetchYouTubeCaptions(url, jobId, useProxy));
+        const cap = (await homeCaptions(url)) || (useProxy && await fetchYouTubeCaptionsProxy(url)) || (await fetchYouTubeCaptionsWeb(url)) || (await fetchYouTubeCaptions(url, jobId, useProxy));
         if (cap && cap.text) {
           console.log(`YouTube captions used (${cap.language}, ${cap.segments.length} lines)`);
           return res.json({ success: true, ...cap, source: 'youtube-captions' });
@@ -408,7 +469,7 @@ app.post('/transcribe', async (req, res) => {
         console.error('TikTok resolver failed, trying yt-dlp:', ttErr.message);
         await downloadWithYtdlp(url, audioPath, useProxy);
       }
-    } else {
+    } else if (!(isYouTube(url) && await homeAudio(url, audioPath))) {
       await downloadWithYtdlp(url, audioPath, useProxy);
     }
 
