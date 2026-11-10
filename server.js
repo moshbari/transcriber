@@ -12,6 +12,22 @@ app.use(express.json());
 
 const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
+// Get Transcript pays for its own transcripts (10 Nov 2026). Its server sends
+// X-GT-Tag = sha256 of the Get Transcript OpenAI key; only a server holding that
+// key can make it, so nobody else can bill it. Every other app: the key above.
+const crypto = require('crypto');
+const GT_KEY = process.env.GT_OPENAI_API_KEY || '';
+const GT_TAG = GT_KEY ? crypto.createHash('sha256').update(GT_KEY).digest('hex') : '';
+const gtOpenai = GT_KEY ? new OpenAI({ apiKey: GT_KEY }) : null;
+const clientFor = (req) => (req && req.gt && gtOpenai) || openai;
+app.use((req, _res, next) => {
+  const tag = String(req.headers['x-gt-tag'] || '');
+  const gt = !!GT_TAG && tag.length === GT_TAG.length && crypto.timingSafeEqual(Buffer.from(tag), Buffer.from(GT_TAG));
+  if (gt) console.log(`[gt] ${req.method} ${req.path} on the Get Transcript key`);
+  req.gt = gt;
+  next();
+});
+
 const isTikTok = (url) => /tiktok\.com|vm\.tiktok|vt\.tiktok/i.test(url);
 const isYouTube = (url) => /youtube\.com|youtu\.be/i.test(url);
 const isMeta = (url) => /instagram\.com|instagr\.am|facebook\.com|fb\.watch|fb\.com/i.test(url);
@@ -377,7 +393,7 @@ async function mediaDuration(file) {
   return parseFloat(out) || 0;
 }
 
-async function transcribeLongAudio(inputPath, jobId) {
+async function transcribeLongAudio(inputPath, jobId, ai = openai) {
   const speech = `/tmp/${jobId}-speech.mp3`;
   const parts = [];
   try {
@@ -402,7 +418,7 @@ async function transcribeLongAudio(inputPath, jobId) {
     let language = '';
     let duration = 0;
     for (const { file, offset } of parts) {
-      const t = await openai.audio.transcriptions.create({
+      const t = await ai.audio.transcriptions.create({
         file: fs.createReadStream(file),
         model: 'whisper-1',
         response_format: 'verbose_json',
@@ -476,7 +492,7 @@ app.post('/transcribe', async (req, res) => {
     console.log('Audio downloaded, starting transcription...');
 
     // Any length now: long audio is cut into pieces instead of refused.
-    const transcription = await transcribeLongAudio(audioPath, jobId);
+    const transcription = await transcribeLongAudio(audioPath, jobId, clientFor(req));
     fs.unlinkSync(audioPath);
 
     console.log('Transcription complete!');
@@ -516,7 +532,7 @@ app.post('/transcribe-audio', audioUpload.single('audio'), async (req, res) => {
   const audioPath = req.file.path + ext;
   try {
     fs.renameSync(req.file.path, audioPath);
-    const transcription = await openai.audio.transcriptions.create({
+    const transcription = await clientFor(req).audio.transcriptions.create({
       file: fs.createReadStream(audioPath),
       model: 'whisper-1',
     });
@@ -539,7 +555,7 @@ app.post('/transcribe-media', mediaUpload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded (field "file").' });
   const jobId = uuidv4();
   try {
-    const result = await transcribeLongAudio(req.file.path, jobId);
+    const result = await transcribeLongAudio(req.file.path, jobId, clientFor(req));
     res.json({ success: true, ...result });
   } catch (error) {
     console.error('transcribe-media error:', error.message);
