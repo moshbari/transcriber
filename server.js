@@ -101,16 +101,21 @@ async function downloadWithYtdlp(url, audioPath, useProxy) {
   const fmt = `-f "bestaudio/best" --extractor-args "youtube:player_client=default,web_safari,mweb,tv;formats=missing_pot"`;
   const attempt = (proxy) =>
     run(`yt-dlp ${ytdlpArgs(url, proxy)} ${fmt} -x --audio-format mp3 --audio-quality 0 -o "${audioPath}" "${url}"`);
+  // Only YouTube tries the paid proxy first. Facebook/Instagram/X download the
+  // WHOLE video (megabytes of proxy GB each, which emptied the 1 GB in Nov
+  // 2026) and mostly work without it, so they try without the proxy first and
+  // only use it if that fails.
+  const proxyFirst = useProxy && isYouTube(url);
   try {
-    await attempt(useProxy);
+    await attempt(proxyFirst);
   } catch (err) {
-    console.error('yt-dlp error:', err.message);
+    console.error(`yt-dlp error${proxyFirst ? '' : ' (no proxy)'}:`, err.message);
     if (!useProxy) throw new Error('Failed to download video');
     try {
-      console.log('Proxy download failed, retrying without the proxy');
-      await attempt(false);
+      console.log(proxyFirst ? 'Proxy download failed, retrying without the proxy' : 'Download failed, retrying through the proxy');
+      await attempt(!proxyFirst);
     } catch (err2) {
-      console.error('yt-dlp error (no proxy):', err2.message);
+      console.error(`yt-dlp error${proxyFirst ? ' (no proxy)' : ' (proxy)'}:`, err2.message);
       throw new Error('Failed to download video');
     }
   }
